@@ -478,6 +478,7 @@ Sets when a child is marked as looking stuck (`needs_attention`) or as long-runn
 | `failedToolAttemptsBeforeAttention` | `3` | Mark the child `needs_attention` after this many failed file-changing tool calls in a row, such as `edit`, `write`, or a bash command that writes files. A successful file-changing call, or more than five minutes between failures, starts the count again. |
 | `notifyOn` | both | Which marks are passed on to `notifyChannels`: `active_long_running`, `needs_attention`. A mark left out still shows in status but sends nothing; without `active_long_running`, the 30-minute check-in is not sent either. `[]` sends none. |
 | `notifyChannels` | `event`, `async`, `intercom` | Where passed-on marks go. `event` posts the parent notices described below. `intercom` also sends `needs_attention` marks to the supervisor when the [intercom bridge](#intercombridge) is active. `async` does nothing on its own: with only `async`, a background run still writes the event to its `events.jsonl`, but no notice is sent. `[]` sends nothing. |
+| `toolTriage` | off | Ask a decision model whether a background child's long-open tool call is still progressing before marking it `needs_attention`; see [Tool triage](#tool-triage). |
 
 A child is marked `active_long_running` at most once, by whichever of the time, turn, or token thresholds is reached first.
 
@@ -488,6 +489,24 @@ When `needsAttentionAfterMs` is not set anywhere, the 60-second default is multi
 A call's `options.control` (see [tool-reference.md](tool-reference.md#launch-options)) overrides these values one field at a time; fields it leaves out come from this file, then from the defaults above. A workflow's `options.control` applies to every `runs.run` and `runs.all` child, and a child's own `control` overrides it one field at a time. In this file, a number that is not a positive integer is ignored and the default applies. `disabledFeatures: ["control-overrides"]` removes the per-call option, and this file still applies.
 
 There is no `control` field in agent frontmatter or `subagents.agentOverrides`. To use different values for one agent's runs, pass `control` on the calls that launch that agent, or launch them from a workflow whose top-level `control` sets the values.
+
+### Tool triage
+
+```json
+{ "control": { "toolTriage": { "model": "openrouter/typesafe/jev-1.16" } } }
+```
+
+A tool call open for `activeNoticeAfterMs` wakes the parent, but elapsed time alone does not show that a command is stuck: builds, test suites, downloads, `sleep` waits, and remote jobs run that long while working. With `toolTriage.model` set, a background run first sends the call's command, its `timeout` argument, how long it has been open, how long ago its output last changed, and the last 1,500 characters of that output to the named [decision model](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md#use-decision-models) (one request, a few hundredths of a cent with Jev on OpenRouter). When the model is at least `deferThreshold` sure the call is progressing or waiting as intended, the notice is deferred and the call checked again after `recheckAfterMs`. Any other verdict, a failed or timed-out request, or a model this Pi does not list sends the notice as before, now with a `Triage:` line and the call's recent output. After `maxDeferrals` deferrals the notice is sent regardless. Each check is recorded in the run's `events.jsonl` as a `subagent.control.tool_triage` row with its verdict, latency, and cost.
+
+| Field | Default | What it does |
+|---|---|---|
+| `model` | none | Decision model as `provider/id`. Required; without it triage is off. |
+| `deferThreshold` | `0.8` | Probability the call is progressing or waiting as intended at which the notice is deferred. |
+| `maxDeferrals` | `3` | Deferrals per tool call before the notice is sent anyway. `0` sends the first notice with the verdict attached. |
+| `recheckAfterMs` | `activeNoticeAfterMs` | Wait before checking a deferred call again. |
+| `timeoutMs` | `15000` | Deadline for one decision-model request. |
+
+Tool output streams before any `tool_result` hook can redact it, so the output tail sent to the model and repeated in the notice is unredacted. Turn triage on only when that output may go to the model's provider. Triage covers background runs only; it is set in settings, not per call, and other `needs_attention` causes (idle, repeated failures, supervisor requests) are unchanged.
 
 ## `globalConcurrencyLimit`
 

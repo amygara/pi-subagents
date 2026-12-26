@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- A background child's tool call open past `control.activeNoticeAfterMs` woke your agent even while the command was plainly working, such as a test suite printing results, a `sleep 420` the child chose, or a remote job. With `control.toolTriage.model` set to a decision model such as `openrouter/typesafe/jev-1.16`, the run first asks that model whether the call's recent output shows it progressing; a confident yes defers the notice and checks again later, at most `maxDeferrals` times. Anything else, including a failed request, sends the notice as before, now with the verdict and the call's recent output. Off by default, because the output it sends has not passed `tool_result` redaction hooks. See [Tool triage](docs/configuration.md#tool-triage).
+
 ### Fixed
 
 - On Windows, a background run died when the Pi that started it exited, so reloading or restarting Pi in the middle of a run lost the run, and the new Pi reported it dead without waking the session that was waiting on it. The run now keeps going after Pi exits, as it does on macOS and Linux, and still opens no console window, including for commands that Pi or an extension starts inside it without hiding their window. A Windows background launch now returns once the run has started and reported its process id. Thanks to [@MylesMCook](https://github.com/MylesMCook) for the report and the suggested fix (#3424).

@@ -23,6 +23,10 @@ export interface MockPi {
 	install(): void;
 	uninstall(): void;
 	onCall(response: MockPiResponse): void;
+	/** Scripts the decision model the runner's child session factory exposes; see `classify` in fake-child-session.ts. */
+	onClassify(responses: Array<Record<string, unknown>>): void;
+	/** Decision-model requests recorded since the last reset. */
+	classifyRequests(): Array<{ model: { provider: string; id: string }; context: { state: Record<string, unknown>; questions: Record<string, unknown> } }>;
 	reset(): void;
 	callCount(): number;
 }
@@ -92,6 +96,17 @@ export function createMockPi(): MockPi {
 			fs.writeFileSync(tempPath, JSON.stringify(response), "utf-8");
 			fs.renameSync(tempPath, finalPath);
 			fs.writeFileSync(path.join(queueDir, DEFAULT_RESPONSE_FILE), JSON.stringify(response), "utf-8");
+		},
+		onClassify(responses) {
+			ensureDir(queueDir);
+			fs.writeFileSync(path.join(queueDir, "classifier.json"), JSON.stringify(responses), "utf-8");
+		},
+		classifyRequests() {
+			try {
+				return fs.readFileSync(path.join(queueDir, "classifier-requests.jsonl"), "utf-8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+			} catch {
+				return [];
+			}
 		},
 		reset() {
 			nextSequence = 0;

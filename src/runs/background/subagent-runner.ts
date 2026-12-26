@@ -67,6 +67,15 @@ import {
 	shouldEmitOpenToolAttention,
 } from "../shared/subagent-control.ts";
 import {
+	type ToolOutputObservation,
+	buildToolTriageRequest,
+	decideToolTriage,
+	observeToolOutput,
+	toolTriageCommand,
+	toolTriageModelRef,
+	toolTriageNoticeTail,
+} from "../shared/tool-progress-triage.ts";
+import {
 	type RunnerSubagentStep as SubagentStep,
 	type RunnerStep,
 	isDynamicRunnerGroup,
@@ -118,7 +127,7 @@ import {
 	summarizeRecentMutatingFailures,
 } from "../shared/long-running-guard.ts";
 import { parseSessionTokens } from "../../shared/session-tokens.ts";
-import type { JsonSchemaObject, TokenUsage } from "../../shared/types.ts";
+import type { ControlEvent, JsonSchemaObject, TokenUsage, ToolTriageVerdict } from "../../shared/types.ts";
 import type { SubagentWorktreeSetupSettings } from "../../agents/agents.ts";
 import {
 	cleanupWorktrees,
@@ -2683,7 +2692,10 @@ export async function runSubagent(
 	// Pi's parallel tool execution emits every tool_execution_start before the first result message, so each
 	// step matches results to calls by toolCallId; pendingToolResults keeps the last-started call for events without one.
 	const pendingToolResultsByCallId = initialStatusSteps.map(() => new Map<string, PendingToolResult>());
-	type ActiveToolCall = { attentionEmitted?: boolean; key: string; tool: string; args: string; startedAt: number; path?: string; blocksSupervisor: boolean };
+	/** Present only while `control.toolTriage` is configured. */
+	type ToolTriageState = { command: string; timeoutSeconds?: number; output?: ToolOutputObservation; verdicts: ToolTriageVerdict[]; deferrals: number; nextCheckAt?: number; inFlight?: AbortController };
+	type ActiveToolCall = { attentionEmitted?: boolean; key: string; tool: string; args: string; startedAt: number; path?: string; blocksSupervisor: boolean; triage?: ToolTriageState };
+	const toolTriage = controlConfig.enabled && childSessions.classify ? controlConfig.toolTriage : undefined;
 	const activeToolCalls = initialStatusSteps.map(() => new Map<string, ActiveToolCall>());
 	const activeToolKeysByName = initialStatusSteps.map(() => new Map<string, string[]>());
 	const activeToolSequences = initialStatusSteps.map(() => 0);
@@ -2713,10 +2725,11 @@ export async function runSubagent(
 		step.currentToolStartedAt = active.startedAt;
 		setOptionalProperty(step, "currentPath", active.path);
 	};
-	const recordActiveToolCall = (flatIndex: number, event: { toolCallId?: unknown; toolName: string }, input: { argsPreview: string; currentPath?: string; blocksSupervisor: boolean; now: number }): ActiveToolCall => {
+	const recordActiveToolCall = (flatIndex: number, event: { toolCallId?: unknown; toolName: string; args?: unknown }, input: { argsPreview: string; currentPath?: string; blocksSupervisor: boolean; now: number }): ActiveToolCall => {
 		const sequence = (activeToolSequences[flatIndex] ?? 0) + 1;
 		activeToolSequences[flatIndex] = sequence;
 		const key = toolTimeoutCallKey(event, sequence);
+		const triageCommand = toolTriage ? toolTriageCommand(event.args) : undefined;
 		const active: ActiveToolCall = {
 			key,
 			tool: event.toolName,
@@ -2724,6 +2737,7 @@ export async function runSubagent(
 			startedAt: input.now,
 			blocksSupervisor: input.blocksSupervisor,
 			...(input.currentPath !== undefined ? { path: input.currentPath } : {}),
+			...(triageCommand ? { triage: { command: triageCommand.command, ...(triageCommand.timeoutSeconds !== undefined ? { timeoutSeconds: triageCommand.timeoutSeconds } : {}), verdicts: [], deferrals: 0 } } : {}),
 		};
 		activeToolCalls[flatIndex]?.set(key, active);
 		const keysByName = activeToolKeysByName[flatIndex];
@@ -2756,7 +2770,10 @@ export async function runSubagent(
 		return key ? removeActiveToolCallKey(flatIndex, key) : undefined;
 	};
 	const openToolAttentionTarget = (flatIndex: number, now: number): ActiveToolCall | undefined => [...(activeToolCalls[flatIndex]?.values() ?? [])]
-		.filter((active) => !active.attentionEmitted && shouldEmitOpenToolAttention({ config: controlConfig, currentTool: active.tool, currentToolStartedAt: active.startedAt, now }))
+		.filter((active) => !active.attentionEmitted
+			&& !active.triage?.inFlight
+			&& (active.triage?.nextCheckAt === undefined || now >= active.triage.nextCheckAt)
+			&& shouldEmitOpenToolAttention({ config: controlConfig, currentTool: active.tool, currentToolStartedAt: active.startedAt, now }))
 		.sort((left, right) => left.startedAt - right.startedAt)[0];
 	const supervisorAttentionSteps = new Map<number, ActivityState | undefined>();
 	// What raised a step's needs_attention, so the state clears once that condition no longer holds.
@@ -2821,6 +2838,83 @@ export async function runSubagent(
 		if (!step || step.status !== "running") return false;
 		const target = openToolAttentionTarget(flatIndex, now);
 		if (!target) return false;
+		if (toolTriage && target.triage) {
+			startToolTriage(flatIndex, target, now);
+			return false;
+		}
+		return emitOpenToolAttention(flatIndex, target, now);
+	};
+	/** Asks the decision model about `target`, then defers or emits; never blocks the activity timer. */
+	const startToolTriage = (flatIndex: number, target: ActiveToolCall, now: number): void => {
+		const state = target.triage!;
+		const config = toolTriage!;
+		const controller = new AbortController();
+		state.inFlight = controller;
+		const request = buildToolTriageRequest({
+			tool: target.tool,
+			command: state.command,
+			...(state.timeoutSeconds !== undefined ? { commandTimeoutSeconds: state.timeoutSeconds } : {}),
+			openMs: Math.max(0, now - target.startedAt),
+			...(state.output ? { output: state.output } : {}),
+			now,
+			previous: state.verdicts,
+		});
+		const timer = setTimeout(() => controller.abort(), config.timeoutMs);
+		timer.unref?.();
+		const startedAt = Date.now();
+		void childSessions.classify!(toolTriageModelRef(config), request, { signal: controller.signal, timeoutMs: config.timeoutMs })
+			.then((result) => ({ result, error: undefined as string | undefined }), (error: unknown) => ({ result: undefined, error: controller.signal.aborted ? `timed out after ${config.timeoutMs}ms` : error instanceof Error ? error.message : String(error) }))
+			.then(({ result, error }) => {
+				clearTimeout(timer);
+				delete state.inFlight;
+				const settledAt = Date.now();
+				const step = statusPayload.steps[flatIndex];
+				// The call closed or the step ended while the model answered: nothing to notify about.
+				if (!step || step.status !== "running" || activeToolCalls[flatIndex]?.get(target.key) !== target || target.attentionEmitted) return;
+				const decision = error !== undefined
+					? { action: "notify" as const, unavailable: `decision model failed: ${error}` }
+					: decideToolTriage({ config, result, previousDeferrals: state.deferrals, now: settledAt });
+				if (decision.verdict) state.verdicts.push(decision.verdict);
+				appendJsonl(eventsPath, JSON.stringify(omitUndefinedProperties({
+					type: "subagent.control.tool_triage",
+					ts: settledAt,
+					runId: id,
+					index: flatIndex,
+					agent: step.agent,
+					toolCallId: target.key.startsWith("id:") ? target.key.slice(3) : undefined,
+					tool: target.tool,
+					action: decision.action,
+					verdict: decision.verdict,
+					unavailable: "unavailable" in decision ? decision.unavailable : undefined,
+					deferrals: state.deferrals,
+					latencyMs: settledAt - startedAt,
+					tokens: result?.usage?.totalTokens,
+					cost: result?.usage?.cost?.total,
+				})));
+				if (decision.action === "defer") {
+					state.deferrals += 1;
+					state.nextCheckAt = settledAt + (config.recheckAfterMs ?? controlConfig.activeNoticeAfterMs);
+					return;
+				}
+				const output = state.output;
+				if (emitOpenToolAttention(flatIndex, target, settledAt, {
+					...(decision.verdict ? { verdict: decision.verdict } : {}),
+					...("unavailable" in decision && decision.unavailable ? { unavailable: decision.unavailable } : {}),
+					deferrals: state.deferrals,
+					...(output?.changedAt !== undefined ? { outputQuietMs: Math.max(0, settledAt - output.changedAt) } : {}),
+					...(toolTriageNoticeTail(output) ? { outputTail: toolTriageNoticeTail(output) } : {}),
+				})) {
+					syncAggregateActivityState();
+					writeStatusPayload();
+				}
+			})
+			.catch((error: unknown) => {
+				console.error(`Tool triage failed for '${id}':`, error);
+			});
+	};
+	const emitOpenToolAttention = (flatIndex: number, target: ActiveToolCall, now: number, triage?: ControlEvent["toolTriage"]): boolean => {
+		const step = statusPayload.steps[flatIndex];
+		if (!step || step.status !== "running") return false;
 		target.attentionEmitted = true;
 		const toolKeys = stepAttentionCauses.get(flatIndex);
 		if (toolKeys) toolKeys.add(target.key);
@@ -2851,6 +2945,7 @@ export async function runSubagent(
 			currentToolDurationMs: toolDurationMs,
 			currentPath: target.path,
 			currentToolArgs: target.args,
+			toolTriage: triage,
 		})));
 		return true;
 	};
@@ -3173,7 +3268,7 @@ export async function runSubagent(
 				step.toolBudget = toolBudgetState(configuredToolBudget, step.toolCount, step.toolBudget?.blockedTool);
 				statusPayload.toolBudget = step.toolBudget;
 			}
-			recordActiveToolCall(flatIndex, { toolCallId: (event as { toolCallId?: unknown }).toolCallId, toolName: event.toolName }, { argsPreview, currentPath, blocksSupervisor, now });
+			recordActiveToolCall(flatIndex, { toolCallId: (event as { toolCallId?: unknown }).toolCallId, toolName: event.toolName, args: event.args }, { argsPreview, currentPath, blocksSupervisor, now });
 			if (blocksSupervisor) pauseRunTimers(flatIndex);
 			const pending: PendingToolResult = omitUndefinedProperties({ tool: event.toolName, path: currentPath, mutates, startedAt: now, progressText: extractReportedProgress(event.toolName, event.args) });
 			pendingToolResults[flatIndex] = pending;
@@ -3208,8 +3303,14 @@ export async function runSubagent(
 					currentPath: step.currentPath,
 				})));
 			}
+		} else if (event.type === "tool_execution_update" && toolTriage) {
+			const callId = (event as { toolCallId?: unknown }).toolCallId;
+			const active = typeof callId === "string" && callId ? activeToolCalls[flatIndex]?.get(`id:${callId}`) : undefined;
+			if (active?.triage) active.triage.output = observeToolOutput(active.triage.output, (event as { partialResult?: unknown }).partialResult, now);
 		} else if (event.type === "tool_execution_end") {
 			const endedTool = removeActiveToolCall(flatIndex, event);
+			// A request still running for a closed call has nothing left to decide; it must not hold the runner open.
+			endedTool?.triage?.inFlight?.abort();
 			if (endedTool) {
 				step.recentTools ??= [];
 				step.recentTools.push({ tool: endedTool.tool, args: endedTool.args, endMs: now });

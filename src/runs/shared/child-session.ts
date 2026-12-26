@@ -174,7 +174,29 @@ export interface ChildSessionFactory {
 	dispose(): Promise<void>;
 	/** `dispose()` for only the children `parentSessionFile`'s session launched (undefined: sessions without a file); pi-web shuts sessions down one at a time. */
 	disposeForParent(parentSessionFile: string | undefined): Promise<void>;
+	/**
+	 * One decision-model request on this factory's model runtime. Resolves undefined when this Pi
+	 * has no decision models or does not list `model` as one; rejects on a failed request.
+	 */
+	classify?(model: { provider: string; id: string }, context: ChildClassifierContext, options: { signal: AbortSignal; timeoutMs: number }): Promise<ChildClassifierResult | undefined>;
 }
+
+export interface ChildClassifierContext {
+	state: Record<string, unknown>;
+	questions: Record<string, unknown>;
+}
+
+export interface ChildClassifierResult {
+	answers?: Record<string, unknown>;
+	stopReason?: string;
+	errorMessage?: string;
+	usage?: { totalTokens?: number; cost?: { total?: number } };
+}
+
+type ClassifierCapableRuntime = {
+	getModelOfType?(type: "classifier", provider: string, id: string): unknown;
+	classify?(model: unknown, context: ChildClassifierContext, options: { signal: AbortSignal; timeoutMs?: number; maxRetries?: number }): Promise<ChildClassifierResult>;
+};
 
 export type PiCodingAgentModule = typeof import("@earendil-works/pi-coding-agent");
 
@@ -799,6 +821,13 @@ export function createDefaultChildSessionFactory(options: DefaultChildSessionFac
 			parentDisposals.set(parentSessionFile, parentDisposalEpoch(parentSessionFile) + 1);
 			await disposeMatching((parent) => parent === parentSessionFile);
 		},
+		async classify(model, context, options) {
+			const modelRuntime = await sharedRuntime(await loadPiCodingAgent()) as unknown as ClassifierCapableRuntime;
+			if (typeof modelRuntime.getModelOfType !== "function" || typeof modelRuntime.classify !== "function") return undefined;
+			const classifier = modelRuntime.getModelOfType("classifier", model.provider, model.id);
+			if (!classifier) return undefined;
+			return modelRuntime.classify(classifier, context, { signal: options.signal, timeoutMs: options.timeoutMs, maxRetries: 0 });
+		},
 	};
 }
 
@@ -818,6 +847,7 @@ function createLazyPlacementFactory(local: ChildSessionFactory): ChildSessionFac
 		async create(launch) { return launch.machine ? (await factory()).create(launch) : local.create(launch); },
 		async dispose() { await (placed ?? local).dispose(); },
 		async disposeForParent(parentSessionFile) { await (placed ?? local).disposeForParent(parentSessionFile); },
+		...(local.classify ? { classify: local.classify.bind(local) } : {}),
 	};
 }
 

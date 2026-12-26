@@ -10,6 +10,7 @@ import { isToolTimeoutExempt } from "./tool-timeout.ts";
 import { createHash } from "node:crypto";
 import { previewDisplayText } from "../../shared/display-text.ts";
 import { toolCall } from "../../shared/tool-call.ts";
+import { formatToolTriageFacts, resolveToolTriageConfig } from "./tool-progress-triage.ts";
 
 const CONTROL_EVENT_TYPES: ControlEventType[] = ["active_long_running", "needs_attention"];
 const CONTROL_NOTIFICATION_CHANNELS: ControlNotificationChannel[] = ["event", "async", "intercom"];
@@ -71,6 +72,8 @@ export function resolveControlConfig(
 	const notifyChannels = parseControlList(override?.notifyChannels, CONTROL_NOTIFICATION_CHANNELS)
 		?? parseControlList(globalConfig?.notifyChannels, CONTROL_NOTIFICATION_CHANNELS)
 		?? DEFAULT_CONTROL_CONFIG.notifyChannels;
+	// Settings only: the per-call `control` schema does not declare it, so tool definitions stay unchanged.
+	const toolTriage = resolveToolTriageConfig(globalConfig?.toolTriage);
 	return {
 		enabled,
 		needsAttentionAfterMs,
@@ -81,6 +84,7 @@ export function resolveControlConfig(
 		failedToolAttemptsBeforeAttention,
 		notifyOn: [...notifyOn],
 		notifyChannels: [...notifyChannels],
+		...(toolTriage ? { toolTriage } : {}),
 	};
 }
 
@@ -147,6 +151,7 @@ export function buildControlEvent(input: {
 	currentToolDurationMs?: number;
 	currentPath?: string;
 	currentToolArgs?: string;
+	toolTriage?: ControlEvent["toolTriage"];
 	elapsedMs?: number;
 	recentFailureSummary?: string;
 	workflowKey?: string;
@@ -182,6 +187,7 @@ export function buildControlEvent(input: {
 		...(input.currentToolDurationMs !== undefined ? { currentToolDurationMs: input.currentToolDurationMs } : {}),
 		...(input.currentPath ? { currentPath: input.currentPath } : {}),
 		...(input.currentToolArgs ? { currentToolArgs: previewDisplayText(input.currentToolArgs, CONTROL_TOOL_ARGS_PREVIEW_CHARS) } : {}),
+		...(input.toolTriage ? { toolTriage: input.toolTriage } : {}),
 		...(elapsedMs !== undefined ? { elapsedMs } : {}),
 		...(input.recentFailureSummary ? { recentFailureSummary: input.recentFailureSummary } : {}),
 		...(input.workflowKey ? { workflowKey: input.workflowKey } : {}),
@@ -265,9 +271,12 @@ export function formatControlNoticeMessage(event: ControlEvent, childIntercomTar
 
 	if (event.reason === "tool_open_threshold" && event.currentTool === "bash") {
 		const command = (label: string, op: string) => `${label}: ${toolCall("subagent_child_command", { op, id: runTarget, index: event.index, toolCallId: event.toolCallId })}`;
+		const triage = event.toolTriage;
 		return lines([
 			...head("Subagent needs attention"),
 			event.currentToolArgs ? `Running: ${event.currentToolArgs}` : undefined,
+			triage ? `Triage: ${formatToolTriageFacts(triage)}` : undefined,
+			triage?.outputTail ? `Recent output:\n${triage.outputTail}` : undefined,
 			"Hint: Inspect the running command and recent output before nudging. A queued steer does not cancel an in-flight bash call. A dev server or watch command may intentionally never return. Elapsed time alone does not prove the command is stuck.",
 			"Recovery: For a local Pi child explicitly granted subagent_command, yield a needed persistent command or cancel the exact incorrect command, then steer the child. Query the command's status to confirm the result. If command controls are unavailable, inspect partial changes and interruption scope before interrupt/resume; interrupt is run-scoped and may affect siblings.",
 			...(event.toolCallId && event.hasCommandController ? [command("Command", "status"), command("Yield", "yield"), command("Cancel", "cancel")] : []),

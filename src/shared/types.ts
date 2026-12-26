@@ -329,6 +329,36 @@ export type ActivityState = "active_long_running" | "needs_attention";
 export type ControlEventType = "active_long_running" | "needs_attention";
 export type ControlNotificationChannel = "event" | "async" | "intercom";
 
+/** Opt-in decision-model check before a long-open tool call wakes the parent. Off unless `model` is set. */
+export interface ToolTriageConfig {
+	/** Decision model as `provider/id`, e.g. `openrouter/typesafe/jev-1.14`. */
+	model?: string;
+	/** Minimum probability that the call is progressing or waiting as intended before the notice is deferred (default 0.8). */
+	deferThreshold?: number;
+	/** Deferrals per tool call before the notice is sent regardless (default 3). */
+	maxDeferrals?: number;
+	/** Wait between checks of a deferred call (default `activeNoticeAfterMs`). */
+	recheckAfterMs?: number;
+	/** Deadline for one decision-model request (default 15000). */
+	timeoutMs?: number;
+}
+
+export interface ResolvedToolTriageConfig {
+	model: string;
+	deferThreshold: number;
+	maxDeferrals: number;
+	recheckAfterMs?: number;
+	timeoutMs: number;
+}
+
+export interface ToolTriageVerdict {
+	label: "progressing" | "expected_wait" | "blocked" | "unclear";
+	/** Probability of progressing plus expected_wait. */
+	working: number;
+	checkedAt: number;
+	model: string;
+}
+
 export interface ControlConfig {
 	enabled?: boolean;
 	needsAttentionAfterMs?: number;
@@ -338,6 +368,7 @@ export interface ControlConfig {
 	failedToolAttemptsBeforeAttention?: number;
 	notifyOn?: ControlEventType[];
 	notifyChannels?: ControlNotificationChannel[];
+	toolTriage?: ToolTriageConfig;
 }
 
 export interface ResolvedControlConfig {
@@ -351,6 +382,7 @@ export interface ResolvedControlConfig {
 	notifyOn: ControlEventType[];
 	notifyChannels: ControlNotificationChannel[];
 	checkInAfterMs?: number;
+	toolTriage?: ResolvedToolTriageConfig;
 }
 
 /**
@@ -395,6 +427,17 @@ export interface ControlEvent {
 	currentPath?: string;
 	/** Bounded, display-safe preview of the open tool call's arguments; the bash open-tool notice shows it as the running command. */
 	currentToolArgs?: string;
+	/** Decision-model triage of a long-open tool call, when `control.toolTriage` is configured. */
+	toolTriage?: {
+		verdict?: ToolTriageVerdict;
+		/** Why no verdict was available; the notice was sent as without triage. */
+		unavailable?: string;
+		deferrals: number;
+		/** Milliseconds since the call's output last changed; absent before any output. */
+		outputQuietMs?: number;
+		/** Bounded tail of the call's live output, unredacted by `tool_result` hooks. */
+		outputTail?: string;
+	};
 	elapsedMs?: number;
 	recentFailureSummary?: string;
 	workflowKey?: string;
