@@ -14,10 +14,12 @@
  * output streams before any `tool_result` hook can redact it, which is why the
  * feature is opt-in and names its model explicitly.
  */
-import type { ControlEvent, ResolvedToolTriageConfig, ToolTriageConfig, ToolTriageVerdict } from "../../shared/types.ts";
+import type { ControlEvent, ResolvedToolTriageConfig, ToolTriageVerdict } from "../../shared/types.ts";
+import type { ChildClassifierResult } from "./child-session.ts";
 
-export const TOOL_TRIAGE_LABELS = ["progressing", "expected_wait", "blocked", "unclear"] as const;
-export type ToolTriageLabel = typeof TOOL_TRIAGE_LABELS[number];
+type ToolTriageLabel = ToolTriageVerdict["label"];
+export const TOOL_TRIAGE_LABELS: readonly ToolTriageLabel[] = ["progressing", "expected_wait", "blocked", "unclear"];
+const WORKING_LABELS: readonly ToolTriageLabel[] = ["progressing", "expected_wait"];
 
 export const DEFAULT_TOOL_TRIAGE = {
 	deferThreshold: 0.8,
@@ -28,7 +30,7 @@ export const DEFAULT_TOOL_TRIAGE = {
 } as const;
 
 /** Characters of the classifier's output tail repeated in a wake notice. */
-export const TOOL_TRIAGE_NOTICE_TAIL_CHARS = 600;
+const NOTICE_TAIL_CHARS = 600;
 
 function parsePositiveInt(value: unknown): number | undefined {
 	return typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : undefined;
@@ -42,9 +44,13 @@ function parseModelRef(value: unknown): { provider: string; id: string } | undef
 	return { provider: trimmed.slice(0, slash), id: trimmed.slice(slash + 1) };
 }
 
-/** Undefined when triage is off: no config, or a model that is not `provider/id`. */
-export function resolveToolTriageConfig(value: ToolTriageConfig | ResolvedToolTriageConfig | undefined): ResolvedToolTriageConfig | undefined {
-	if (!value || typeof value !== "object") return undefined;
+/**
+ * Undefined when triage is off: no config, or a model that is not `provider/id`. Takes `unknown` so
+ * settings, a recovery descriptor, and the runner's config all pass through the same check.
+ */
+export function resolveToolTriageConfig(input: unknown): ResolvedToolTriageConfig | undefined {
+	if (!input || typeof input !== "object" || Array.isArray(input)) return undefined;
+	const value = input as Record<string, unknown>;
 	const model = typeof value.model === "string" ? value.model.trim() : undefined;
 	if (!model || !parseModelRef(model)) return undefined;
 	const threshold = typeof value.deferThreshold === "number" && Number.isFinite(value.deferThreshold) && value.deferThreshold > 0 && value.deferThreshold <= 1
@@ -108,7 +114,7 @@ export function observeToolOutput(current: ToolOutputObservation | undefined, pa
 	return current;
 }
 
-export interface ToolTriageEvidence {
+interface ToolTriageEvidence {
 	tool: string;
 	/** The call's full command or argument text, bounded. */
 	command: string;
@@ -164,20 +170,17 @@ export function buildToolTriageRequest(evidence: ToolTriageEvidence): { state: R
 	};
 }
 
-export type ToolTriageDecision =
+type ToolTriageDecision =
 	| { action: "defer"; verdict: ToolTriageVerdict }
 	| { action: "notify"; verdict?: ToolTriageVerdict; unavailable?: string };
 
-export interface ToolTriageClassifierResult {
-	answers?: Record<string, unknown>;
-	stopReason?: string;
-	errorMessage?: string;
-}
+/** How far a distribution's sum may stray from 1 (providers round each probability). */
+const PROBABILITY_SUM_TOLERANCE = 0.05;
 
-/** Reads the classifier result; anything but a confident working verdict notifies. */
+/** Reads the classifier result; anything but a confident, well-formed working verdict notifies. */
 export function decideToolTriage(input: {
 	config: ResolvedToolTriageConfig;
-	result: ToolTriageClassifierResult | undefined;
+	result: ChildClassifierResult | undefined;
 	previousDeferrals: number;
 	now: number;
 }): ToolTriageDecision {
@@ -185,18 +188,20 @@ export function decideToolTriage(input: {
 	if (!result) return { action: "notify", unavailable: "decision model unavailable" };
 	if (result.stopReason !== "stop") return { action: "notify", unavailable: result.errorMessage ? `decision model ${result.stopReason}: ${result.errorMessage}` : `decision model ${result.stopReason ?? "failed"}` };
 	const answer = result.answers?.status as { type?: unknown; choice?: unknown; probabilities?: unknown } | undefined;
-	const probabilities = answer?.probabilities && typeof answer.probabilities === "object" ? answer.probabilities as Record<string, unknown> : undefined;
-	const probability = (label: ToolTriageLabel): number | undefined => {
-		const value = probabilities?.[label];
-		return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1 ? value : undefined;
-	};
-	const label = typeof answer?.choice === "string" && (TOOL_TRIAGE_LABELS as readonly string[]).includes(answer.choice) ? answer.choice as ToolTriageLabel : undefined;
-	const working = (probability("progressing") ?? 0) + (probability("expected_wait") ?? 0);
-	if (!label || !probabilities || TOOL_TRIAGE_LABELS.every((candidate) => probability(candidate) === undefined)) {
-		return { action: "notify", unavailable: "decision model returned no usable answer" };
+	const malformed = { action: "notify" as const, unavailable: "decision model returned no usable answer" };
+	if (answer?.type !== "choice" || !answer.probabilities || typeof answer.probabilities !== "object") return malformed;
+	const probabilities = answer.probabilities as Record<string, unknown>;
+	const label = TOOL_TRIAGE_LABELS.find((candidate) => candidate === answer.choice);
+	let sum = 0;
+	for (const value of Object.values(probabilities)) {
+		if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) return malformed;
+		sum += value;
 	}
+	if (!label || Math.abs(sum - 1) > PROBABILITY_SUM_TOLERANCE) return malformed;
+	const working = WORKING_LABELS.reduce((total, candidate) => total + ((probabilities[candidate] as number | undefined) ?? 0), 0);
 	const verdict: ToolTriageVerdict = { label, working: Math.round(working * 1000) / 1000, checkedAt: input.now, model: input.config.model };
-	if (working >= input.config.deferThreshold && input.previousDeferrals < input.config.maxDeferrals) return { action: "defer", verdict };
+	const confident = WORKING_LABELS.includes(label) && working >= input.config.deferThreshold;
+	if (confident && input.previousDeferrals < input.config.maxDeferrals) return { action: "defer", verdict };
 	return { action: "notify", verdict };
 }
 
@@ -213,5 +218,5 @@ export function formatToolTriageFacts(triage: NonNullable<ControlEvent["toolTria
 export function toolTriageNoticeTail(output: ToolOutputObservation | undefined): string | undefined {
 	const text = output?.tail.trimEnd();
 	if (!text) return undefined;
-	return text.length > TOOL_TRIAGE_NOTICE_TAIL_CHARS ? `…${text.slice(-TOOL_TRIAGE_NOTICE_TAIL_CHARS)}` : text;
+	return text.length > NOTICE_TAIL_CHARS ? `…${text.slice(-NOTICE_TAIL_CHARS)}` : text;
 }

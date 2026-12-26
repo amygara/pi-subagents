@@ -71,6 +71,7 @@ import {
 	buildToolTriageRequest,
 	decideToolTriage,
 	observeToolOutput,
+	resolveToolTriageConfig,
 	toolTriageCommand,
 	toolTriageModelRef,
 	toolTriageNoticeTail,
@@ -92,7 +93,7 @@ import { retainsChildCommand } from "../shared/child-commands.ts";
 import type { InheritedChildRuntime } from "../shared/child-launch.ts";
 import { buildRunnerChildLaunch } from "./runner-child-launch.ts";
 import { normalizeExtensionBindings } from "../shared/extension-bindings.ts";
-import type { ChildSessionFactory, DefaultChildSessionFactoryOptions } from "../shared/child-session.ts";
+import type { ChildClassifierResult, ChildSessionFactory, DefaultChildSessionFactoryOptions } from "../shared/child-session.ts";
 import { runChildSession, type ChildEvent, type RunChildSessionResult, type SteerDelivery, type StepSteerHandler } from "./run-child-session.ts";
 import { isBlockingSupervisorTool, pauseForSupervisorWait, startPausableTimer, type PausableTimer } from "../shared/supervisor-wait-timer.ts";
 import { loadRunnerChildSessionFactory } from "./runner-child-sessions.ts";
@@ -2695,7 +2696,8 @@ export async function runSubagent(
 	/** Present only while `control.toolTriage` is configured. */
 	type ToolTriageState = { command: string; timeoutSeconds?: number; output?: ToolOutputObservation; verdicts: ToolTriageVerdict[]; deferrals: number; nextCheckAt?: number; inFlight?: AbortController };
 	type ActiveToolCall = { attentionEmitted?: boolean; key: string; tool: string; args: string; startedAt: number; path?: string; blocksSupervisor: boolean; triage?: ToolTriageState };
-	const toolTriage = controlConfig.enabled && childSessions.classify ? controlConfig.toolTriage : undefined;
+	// Resolved again here: a revived run's config comes from a descriptor on disk.
+	const toolTriage = controlConfig.enabled && childSessions.classify ? resolveToolTriageConfig(controlConfig.toolTriage) : undefined;
 	const activeToolCalls = initialStatusSteps.map(() => new Map<string, ActiveToolCall>());
 	const activeToolKeysByName = initialStatusSteps.map(() => new Map<string, string[]>());
 	const activeToolSequences = initialStatusSteps.map(() => 0);
@@ -2859,58 +2861,72 @@ export async function runSubagent(
 			now,
 			previous: state.verdicts,
 		});
-		const timer = setTimeout(() => controller.abort(), config.timeoutMs);
-		timer.unref?.();
 		const startedAt = Date.now();
-		void childSessions.classify!(toolTriageModelRef(config), request, { signal: controller.signal, timeoutMs: config.timeoutMs })
-			.then((result) => ({ result, error: undefined as string | undefined }), (error: unknown) => ({ result: undefined, error: controller.signal.aborted ? `timed out after ${config.timeoutMs}ms` : error instanceof Error ? error.message : String(error) }))
-			.then(({ result, error }) => {
-				clearTimeout(timer);
-				delete state.inFlight;
-				const settledAt = Date.now();
-				const step = statusPayload.steps[flatIndex];
-				// The call closed or the step ended while the model answered: nothing to notify about.
-				if (!step || step.status !== "running" || activeToolCalls[flatIndex]?.get(target.key) !== target || target.attentionEmitted) return;
-				const decision = error !== undefined
-					? { action: "notify" as const, unavailable: `decision model failed: ${error}` }
-					: decideToolTriage({ config, result, previousDeferrals: state.deferrals, now: settledAt });
-				if (decision.verdict) state.verdicts.push(decision.verdict);
-				appendJsonl(eventsPath, JSON.stringify(omitUndefinedProperties({
-					type: "subagent.control.tool_triage",
-					ts: settledAt,
-					runId: id,
-					index: flatIndex,
-					agent: step.agent,
-					toolCallId: target.key.startsWith("id:") ? target.key.slice(3) : undefined,
-					tool: target.tool,
-					action: decision.action,
-					verdict: decision.verdict,
-					unavailable: "unavailable" in decision ? decision.unavailable : undefined,
-					deferrals: state.deferrals,
-					latencyMs: settledAt - startedAt,
-					tokens: result?.usage?.totalTokens,
-					cost: result?.usage?.cost?.total,
-				})));
-				if (decision.action === "defer") {
-					state.deferrals += 1;
-					state.nextCheckAt = settledAt + (config.recheckAfterMs ?? controlConfig.activeNoticeAfterMs);
-					return;
-				}
-				const output = state.output;
-				if (emitOpenToolAttention(flatIndex, target, settledAt, {
-					...(decision.verdict ? { verdict: decision.verdict } : {}),
-					...("unavailable" in decision && decision.unavailable ? { unavailable: decision.unavailable } : {}),
-					deferrals: state.deferrals,
-					...(output?.changedAt !== undefined ? { outputQuietMs: Math.max(0, settledAt - output.changedAt) } : {}),
-					...(toolTriageNoticeTail(output) ? { outputTail: toolTriageNoticeTail(output) } : {}),
-				})) {
-					syncAggregateActivityState();
-					writeStatusPayload();
-				}
-			})
-			.catch((error: unknown) => {
-				console.error(`Tool triage failed for '${id}':`, error);
-			});
+		const decide = (result: ChildClassifierResult | undefined, error: string | undefined): void => {
+			const settledAt = Date.now();
+			const step = statusPayload.steps[flatIndex];
+			// The call closed or the step ended while the model answered: nothing to notify about.
+			if (!step || step.status !== "running" || activeToolCalls[flatIndex]?.get(target.key) !== target || target.attentionEmitted) return;
+			const decision = error !== undefined
+				? { action: "notify" as const, unavailable: `decision model failed: ${error}` }
+				: decideToolTriage({ config, result, previousDeferrals: state.deferrals, now: settledAt });
+			if (decision.verdict) state.verdicts.push(decision.verdict);
+			appendJsonl(eventsPath, JSON.stringify(omitUndefinedProperties({
+				type: "subagent.control.tool_triage",
+				ts: settledAt,
+				runId: id,
+				index: flatIndex,
+				agent: step.agent,
+				toolCallId: target.key.startsWith("id:") ? target.key.slice(3) : undefined,
+				tool: target.tool,
+				action: decision.action,
+				verdict: decision.verdict,
+				unavailable: "unavailable" in decision ? decision.unavailable : undefined,
+				deferrals: state.deferrals,
+				latencyMs: settledAt - startedAt,
+				tokens: result?.usage?.totalTokens,
+				cost: result?.usage?.cost?.total,
+			})));
+			if (decision.action === "defer") {
+				state.deferrals += 1;
+				state.nextCheckAt = settledAt + (config.recheckAfterMs ?? controlConfig.activeNoticeAfterMs);
+				return;
+			}
+			const output = state.output;
+			const outputTail = toolTriageNoticeTail(output);
+			if (emitOpenToolAttention(flatIndex, target, settledAt, {
+				...(decision.verdict ? { verdict: decision.verdict } : {}),
+				...("unavailable" in decision && decision.unavailable ? { unavailable: decision.unavailable } : {}),
+				deferrals: state.deferrals,
+				...(output?.changedAt !== undefined ? { outputQuietMs: Math.max(0, settledAt - output.changedAt) } : {}),
+				...(outputTail ? { outputTail } : {}),
+			})) {
+				syncAggregateActivityState();
+				writeStatusPayload();
+			}
+		};
+		// Settles once: the first of the answer, a failure, or the runner's own deadline, which holds
+		// even when a classifier ignores the abort. Later outcomes are dropped.
+		let settled = false;
+		const settle = (result: ChildClassifierResult | undefined, error: string | undefined): void => {
+			if (settled) return;
+			settled = true;
+			clearTimeout(timer);
+			delete state.inFlight;
+			try {
+				decide(result, error);
+			} catch (decideError) {
+				console.error(`Tool triage failed for '${id}':`, decideError);
+			}
+		};
+		const timer = setTimeout(() => {
+			controller.abort();
+			settle(undefined, `timed out after ${config.timeoutMs}ms`);
+		}, config.timeoutMs);
+		timer.unref?.();
+		void Promise.resolve()
+			.then(() => childSessions.classify!(toolTriageModelRef(config), request, { signal: controller.signal, timeoutMs: config.timeoutMs }))
+			.then((result) => settle(result, undefined), (error: unknown) => settle(undefined, error instanceof Error ? error.message : String(error)));
 	};
 	const emitOpenToolAttention = (flatIndex: number, target: ActiveToolCall, now: number, triage?: ControlEvent["toolTriage"]): boolean => {
 		const step = statusPayload.steps[flatIndex];

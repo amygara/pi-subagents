@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { buildControlEvent, formatControlNoticeMessage, resolveControlConfig } from "../../src/runs/shared/subagent-control.ts";
+import { createDefaultChildSessionFactory, type PiCodingAgentModule } from "../../src/runs/shared/child-session.ts";
 import {
 	DEFAULT_TOOL_TRIAGE,
 	TOOL_TRIAGE_LABELS,
@@ -24,6 +25,8 @@ describe("tool progress triage config", () => {
 	it("is off without a provider/id model", () => {
 		assert.equal(resolveToolTriageConfig(undefined), undefined);
 		assert.equal(resolveToolTriageConfig({}), undefined);
+		assert.equal(resolveToolTriageConfig({ model: 42 }), undefined);
+		assert.equal(resolveToolTriageConfig(["openrouter/typesafe/jev-1.16"]), undefined);
 		assert.equal(resolveToolTriageConfig({ model: "jev-1.16" }), undefined);
 		assert.equal(resolveToolTriageConfig({ model: "openrouter/" }), undefined);
 	});
@@ -123,6 +126,27 @@ describe("tool triage decision", () => {
 		assert.equal(capped.verdict?.label, "progressing");
 	});
 
+	it("notifies when the chosen label is not a working one, however the probabilities fall", () => {
+		const contradictory = decideToolTriage({ config, result: answer({ progressing: 0.8, expected_wait: 0.1, blocked: 0.05, unclear: 0.05 }, "blocked"), previousDeferrals: 0, now: 1 });
+		assert.equal(contradictory.action, "notify");
+		assert.equal(contradictory.verdict?.label, "blocked");
+		assert.equal(decideToolTriage({ config, result: answer({ progressing: 0.5, expected_wait: 0.45, blocked: 0, unclear: 0.05 }, "unclear"), previousDeferrals: 0, now: 1 }).action, "notify");
+	});
+
+	it("rejects a distribution that is not one", () => {
+		for (const probabilities of [
+			{ progressing: 0.9, expected_wait: 0.9, blocked: 0, unclear: 0 },
+			{ progressing: 0.5, expected_wait: 0.2, blocked: 0, unclear: 0 },
+			{ progressing: 0.95, expected_wait: 0.05, blocked: -0.01, unclear: 0.01 },
+		]) {
+			assert.deepEqual(decideToolTriage({ config, result: answer(probabilities, "progressing"), previousDeferrals: 0, now: 1 }), { action: "notify", unavailable: "decision model returned no usable answer" });
+		}
+		const rounded = decideToolTriage({ config, result: answer({ progressing: 0.97, expected_wait: 0.02, blocked: 0.01, unclear: 0.01 }), previousDeferrals: 0, now: 1 });
+		assert.equal(rounded.action, "defer");
+		const bool = { stopReason: "stop", answers: { status: { type: "bool", choice: "progressing", probabilities: { progressing: 1 } } } };
+		assert.equal(decideToolTriage({ config, result: bool, previousDeferrals: 0, now: 1 }).action, "notify");
+	});
+
 	it("notifies without a verdict when the model is unavailable, failed, or malformed", () => {
 		assert.deepEqual(decideToolTriage({ config, result: undefined, previousDeferrals: 0, now: 1 }), { action: "notify", unavailable: "decision model unavailable" });
 		assert.deepEqual(decideToolTriage({ config, result: { stopReason: "error", errorMessage: "429" }, previousDeferrals: 0, now: 1 }), { action: "notify", unavailable: "decision model error: 429" });
@@ -145,6 +169,14 @@ describe("tool triage notice", () => {
 		assert.match(formatControlNoticeMessage({ ...event, toolTriage: undefined }), /\nRunning: python -m http\.server 8000\nHint:/);
 	});
 
+	it("adds the verdict to a long-open notice for a tool other than bash", () => {
+		const notice = formatControlNoticeMessage(buildControlEvent({
+			to: "needs_attention", runId: "run-1", agent: "worker", reason: "tool_open_threshold", currentTool: "ctx_execute",
+			toolTriage: { verdict: { label: "unclear", working: 0.4, checkedAt: 1, model: "a/b" }, deferrals: 1, outputQuietMs: 5000, outputTail: "step 3 of 9" },
+		}));
+		assert.match(notice, /\nTriage: unclear \(working 40%\) \| output last changed 5s ago \| after 1 deferral\nRecent output:\nstep 3 of 9\n/);
+	});
+
 	it("names an unavailable verdict and the deferrals already spent", () => {
 		assert.equal(formatToolTriageFacts({ unavailable: "decision model failed: timed out after 15000ms", deferrals: 0 }), "unavailable: decision model failed: timed out after 15000ms | no output yet");
 		assert.equal(formatToolTriageFacts({ verdict: { label: "progressing", working: 0.97, checkedAt: 1, model: "a/b" }, deferrals: 3, outputQuietMs: 2000 }), "progressing (working 97%) | output last changed 2s ago | after 3 deferrals");
@@ -155,5 +187,31 @@ describe("tool triage notice", () => {
 		assert.equal(toolTriageNoticeTail({ tail: "  \n", length: 3 }), undefined);
 		const tail = toolTriageNoticeTail({ tail: `${"x".repeat(700)}end\n`, length: 704 })!;
 		assert.ok(tail.startsWith("…") && tail.endsWith("end") && tail.length === 601);
+	});
+});
+
+describe("child session factory decision-model requests", () => {
+	const factoryWith = (runtime: Record<string, unknown>) => createDefaultChildSessionFactory({
+		loadPiCodingAgent: async () => ({ ModelRuntime: { create: async () => runtime } }) as unknown as PiCodingAgentModule,
+	});
+	const context = { state: { command: "npm test" }, questions: {} };
+
+	it("resolves undefined on a Pi without decision models or without the named model", async () => {
+		const signal = new AbortController().signal;
+		assert.equal(await factoryWith({}).classify!({ provider: "openrouter", id: "typesafe/jev-1.16" }, context, { signal, timeoutMs: 1000 }), undefined);
+		const unknown = factoryWith({ getModelOfType: () => undefined, classify: async () => { throw new Error("must not be called"); } });
+		assert.equal(await unknown.classify!({ provider: "openrouter", id: "typesafe/jev-1.16" }, context, { signal, timeoutMs: 1000 }), undefined);
+	});
+
+	it("asks the runtime once, with the caller's signal and deadline and no retries", async () => {
+		const calls: unknown[][] = [];
+		const model = { provider: "openrouter", id: "typesafe/jev-1.16" };
+		const factory = factoryWith({
+			getModelOfType: (type: string, provider: string, id: string) => (type === "classifier" && provider === model.provider && id === model.id ? model : undefined),
+			classify: async (...args: unknown[]) => { calls.push(args); return { stopReason: "stop", answers: {} }; },
+		});
+		const signal = new AbortController().signal;
+		assert.deepEqual(await factory.classify!(model, context, { signal, timeoutMs: 1234 }), { stopReason: "stop", answers: {} });
+		assert.deepEqual(calls, [[model, context, { signal, timeoutMs: 1234, maxRetries: 0 }]]);
 	});
 });

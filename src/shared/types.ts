@@ -368,6 +368,10 @@ export interface ControlConfig {
 	failedToolAttemptsBeforeAttention?: number;
 	notifyOn?: ControlEventType[];
 	notifyChannels?: ControlNotificationChannel[];
+}
+
+/** `control` in settings: everything a call may override, plus fields only settings set. */
+export interface ControlSettings extends ControlConfig {
 	toolTriage?: ToolTriageConfig;
 }
 
@@ -2910,7 +2914,7 @@ export interface ExtensionConfig {
 	 * leave no run time before the checkpoint disarm it.
 	 */
 	checkpointBeforeDeadlineMs?: number;
-	control?: ControlConfig;
+	control?: ControlSettings;
 	completionBatch?: CompletionBatchConfig;
 	toolBudget?: ToolBudgetConfig;
 	/** Opt-in native tool permissions. Bash remains outside this policy. */

@@ -89,6 +89,15 @@ describe("open-tool triage in the background runner", { skip: !available ? "pi p
 		assert.equal(unknown.notices[0].event.toolTriage.unavailable, "decision model unavailable");
 	});
 
+	it("sends the notice at the runner's deadline when the decision model never answers", { skip }, async () => {
+		mockPi.onCall({ steps: longBash("make", "cc -c a.c\n", 2200) });
+		mockPi.onClassify([{ hang: true }]);
+		const { notices, triage: rows } = await run(`triage-hang-${Date.now().toString(36)}`, triage({ timeoutMs: 400 }));
+		assert.equal(notices.length, 1);
+		assert.equal(notices[0].event.toolTriage.unavailable, "decision model failed: timed out after 400ms");
+		assert.deepEqual(rows.map((row) => row.action), ["notify"]);
+	});
+
 	it("notifies once the call has used its deferrals", { skip }, async () => {
 		mockPi.onCall({ steps: longBash("npm test", "ok 1\n", 2500) });
 		mockPi.onClassify([PROGRESSING]);

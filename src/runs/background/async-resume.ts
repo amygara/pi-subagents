@@ -10,6 +10,7 @@ import { validateToolBudgetConfig } from "../shared/tool-budget.ts";
 import { validateUsageBudgetConfig } from "../shared/usage-budget.ts";
 import { intersectSubagentCapabilityCeilings, normalizeCapabilityCeilingAllowedAgents, parseSubagentCapabilityCeiling, type ResolvedSubagentCapabilityCeiling } from "../shared/capability-ceiling.ts";
 import { validateRunFanoutBudgetDescriptor } from "../shared/run-fanout-budget.ts";
+import { resolveToolTriageConfig } from "../shared/tool-progress-triage.ts";
 import { ownsRun } from "../shared/run-ownership.ts";
 import { reconcileAsyncRun } from "./stale-run-reconciler.ts";
 import { resultFilePath, resultPayloadPathForIndexedRun } from "./result-files.ts";
@@ -469,6 +470,11 @@ export function readAsyncRecoveryDescriptor(runsRoot: string, runId: string): St
 		}
 		if (!Array.isArray(control.notifyOn) || control.notifyOn.some((item) => item !== "active_long_running" && item !== "needs_attention")) throw new Error(`Invalid async recovery descriptor '${descriptorPath}': controlConfig.notifyOn is invalid.`);
 		if (!Array.isArray(control.notifyChannels) || control.notifyChannels.some((item) => item !== "event" && item !== "async" && item !== "intercom")) throw new Error(`Invalid async recovery descriptor '${descriptorPath}': controlConfig.notifyChannels is invalid.`);
+		if (control.toolTriage !== undefined) {
+			const toolTriage = resolveToolTriageConfig(control.toolTriage);
+			if (!toolTriage) throw new Error(`Invalid async recovery descriptor '${descriptorPath}': controlConfig.toolTriage is invalid.`);
+			control.toolTriage = toolTriage;
+		}
 	}
 	if (parsed.acceptance !== undefined) parsed.acceptance = normalizeRecoveryAcceptance(parsed.acceptance, descriptorPath);
 	if (parsed.nestedChildScopes !== undefined) {

@@ -107,6 +107,36 @@ describe("async recovery descriptor", () => {
 		}
 	});
 
+	it("normalizes a persisted toolTriage and rejects an invalid one", () => {
+		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-async-recovery-tool-triage-"));
+		try {
+			const write = (toolTriage: unknown) => writeFileCreatingDir(recoveryDescriptorPath(path.join(root, "runs"), "run"), JSON.stringify({
+				version: 1,
+				runFanoutBudget: runFanoutBudget("run-tool-triage"),
+				sourceRunId: "run-tool-triage",
+				agent: "worker",
+				cwd: root,
+				systemPromptMode: "replace",
+				inheritGlobalContext: false,
+				inheritProjectContext: false,
+				inheritSkills: false,
+				outputMode: "inline",
+				maxSubagentDepth: 2,
+				share: false,
+				controlConfig: {
+					enabled: true, needsAttentionAfterMs: 60_000, activeNoticeAfterMs: 240_000, failedToolAttemptsBeforeAttention: 3,
+					notifyOn: ["needs_attention"], notifyChannels: ["event"], toolTriage,
+				},
+			}), "utf-8");
+			write({ model: "openrouter/typesafe/jev-1.16", deferThreshold: 7 });
+			assert.deepEqual(readAsyncRecoveryDescriptor(path.join(root, "runs"), "run")?.controlConfig?.toolTriage, { model: "openrouter/typesafe/jev-1.16", deferThreshold: 0.8, maxDeferrals: 3, timeoutMs: 15_000 });
+			write({ model: 42 });
+			assert.throws(() => readAsyncRecoveryDescriptor(path.join(root, "runs"), "run"), /controlConfig\.toolTriage is invalid/);
+		} finally {
+			fs.rmSync(root, { recursive: true, force: true });
+		}
+	});
+
 	it("accepts a safe baseRef in persisted recovery descriptors", () => {
 		const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-async-recovery-base-ref-"));
 		try {

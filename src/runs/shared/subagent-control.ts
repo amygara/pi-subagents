@@ -2,6 +2,7 @@ import {
 	type ActivityState,
 	type ControlConfig,
 	type ControlEvent,
+	type ControlSettings,
 	type ControlEventType,
 	type ControlNotificationChannel,
 	type ResolvedControlConfig,
@@ -44,7 +45,7 @@ function parseControlList<T extends string>(value: unknown, allowed: readonly T[
 }
 
 export function resolveControlConfig(
-	globalConfig?: ControlConfig,
+	globalConfig?: ControlSettings,
 	override?: ControlConfig,
 ): ResolvedControlConfig {
 	const enabled = override?.enabled ?? globalConfig?.enabled ?? DEFAULT_CONTROL_CONFIG.enabled;
@@ -72,7 +73,7 @@ export function resolveControlConfig(
 	const notifyChannels = parseControlList(override?.notifyChannels, CONTROL_NOTIFICATION_CHANNELS)
 		?? parseControlList(globalConfig?.notifyChannels, CONTROL_NOTIFICATION_CHANNELS)
 		?? DEFAULT_CONTROL_CONFIG.notifyChannels;
-	// Settings only: the per-call `control` schema does not declare it, so tool definitions stay unchanged.
+	// Settings only: a call's `control` cannot set it, so the per-call schema and tool definitions stay unchanged.
 	const toolTriage = resolveToolTriageConfig(globalConfig?.toolTriage);
 	return {
 		enabled,
@@ -254,6 +255,10 @@ export function formatControlNoticeMessage(event: ControlEvent, childIntercomTar
 		`Signal: ${event.message}`,
 		facts ? `Facts: ${facts}` : undefined,
 	];
+	const triageLines = event.toolTriage ? [
+		`Triage: ${formatToolTriageFacts(event.toolTriage)}`,
+		event.toolTriage.outputTail ? `Recent output:\n${event.toolTriage.outputTail}` : undefined,
+	] : [];
 	const status = `Status: ${toolCall("subagent_status", { id: runTarget })}`;
 	const interrupt = `Interrupt: ${toolCall("subagent_stop", { ids: [runTarget], interrupt: true })}`;
 	const lines = (items: Array<string | undefined>) => items.filter((line): line is string => Boolean(line)).join("\n");
@@ -271,12 +276,10 @@ export function formatControlNoticeMessage(event: ControlEvent, childIntercomTar
 
 	if (event.reason === "tool_open_threshold" && event.currentTool === "bash") {
 		const command = (label: string, op: string) => `${label}: ${toolCall("subagent_child_command", { op, id: runTarget, index: event.index, toolCallId: event.toolCallId })}`;
-		const triage = event.toolTriage;
 		return lines([
 			...head("Subagent needs attention"),
 			event.currentToolArgs ? `Running: ${event.currentToolArgs}` : undefined,
-			triage ? `Triage: ${formatToolTriageFacts(triage)}` : undefined,
-			triage?.outputTail ? `Recent output:\n${triage.outputTail}` : undefined,
+			...triageLines,
 			"Hint: Inspect the running command and recent output before nudging. A queued steer does not cancel an in-flight bash call. A dev server or watch command may intentionally never return. Elapsed time alone does not prove the command is stuck.",
 			"Recovery: For a local Pi child explicitly granted subagent_command, yield a needed persistent command or cancel the exact incorrect command, then steer the child. Query the command's status to confirm the result. If command controls are unavailable, inspect partial changes and interruption scope before interrupt/resume; interrupt is run-scoped and may affect siblings.",
 			...(event.toolCallId && event.hasCommandController ? [command("Command", "status"), command("Yield", "yield"), command("Cancel", "cancel")] : []),
@@ -290,6 +293,7 @@ export function formatControlNoticeMessage(event: ControlEvent, childIntercomTar
 		: undefined;
 	return lines([
 		...head("Subagent needs attention"),
+		...triageLines,
 		event.recentFailureSummary ? `Recent failures: ${event.recentFailureSummary}` : undefined,
 		supervisorHint,
 		"Hint: Inspect status first unless the run is clearly blocked. Use steer for a top-level live async child, routed resume for a live nested child, or resume to revive a paused/completed/failed child.",

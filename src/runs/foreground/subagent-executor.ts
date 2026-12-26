@@ -183,6 +183,7 @@ import {
 	type ArtifactConfig,
 	type ArtifactPaths,
 	type ControlConfig,
+	type ControlSettings,
 	type ControlEvent,
 	type Details,
 	type ExtensionConfig,
@@ -5542,7 +5543,7 @@ function mergeWorkflowControlOverrides(workflowControl: ControlConfig | undefine
 	return { ...workflowControl, ...childControl };
 }
 
-export function resolveRevivalControlConfig(input: { globalConfig?: ControlConfig; requestedControl?: ControlConfig; recoveryControlConfig?: ResolvedControlConfig }): ResolvedControlConfig {
+export function resolveRevivalControlConfig(input: { globalConfig?: ControlSettings; requestedControl?: ControlConfig; recoveryControlConfig?: ResolvedControlConfig }): ResolvedControlConfig {
 	if (input.requestedControl === undefined) return input.recoveryControlConfig ?? resolveControlConfig(input.globalConfig, undefined);
 	return resolveControlConfig(input.recoveryControlConfig ?? input.globalConfig, input.requestedControl);
 }

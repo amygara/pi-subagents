@@ -538,9 +538,10 @@ export function createFakeChildSessions(queueDir: () => string): FakeChildSessio
 		},
 		/**
 		 * Replays `classifier.json` from the queue dir: an array of responses used in order, the last
-		 * one repeating. A response is a classifier result, `{ "throw": "message" }`, or
-		 * `{ "unavailable": true }`; `delayMs` waits first. Each request is appended to
-		 * `classifier-requests.jsonl`. Without the file the model is unavailable.
+		 * one repeating. A response is a classifier result, `{ "throw": "message" }`,
+		 * `{ "unavailable": true }`, or `{ "hang": true }` (never settles, ignoring abort); `delayMs`
+		 * waits first. Each request is appended to `classifier-requests.jsonl`. Without the file the
+		 * model is unavailable.
 		 */
 		async classify(model, context, options) {
 			const dir = queueDir();
@@ -553,6 +554,7 @@ export function createFakeChildSessions(queueDir: () => string): FakeChildSessio
 			}
 			const used = fs.readFileSync(path.join(dir, "classifier-requests.jsonl"), "utf-8").trim().split("\n").length;
 			const response = responses[Math.min(used - 1, responses.length - 1)] ?? {};
+			if (response.hang === true) return new Promise(() => {});
 			if (typeof response.delayMs === "number") {
 				await new Promise<void>((resolve, reject) => {
 					const timer = setTimeout(resolve, response.delayMs as number);
